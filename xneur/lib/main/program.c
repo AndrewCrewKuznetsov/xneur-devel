@@ -332,6 +332,7 @@ static Window program_update(struct _program *p)
 	// Can update `p->focus->owner_window`
 	int changed = p->focus->get_focus_status(p->focus, &p->app_forced_mode, &p->app_excluded, &p->app_autocompletion_mode);
 	if (changed) {
+		p->undo_layout = NO_LANGUAGE;
 		p->event->set_owner_window(p->event, p->focus->owner_window);
 		// If application is excluded from tracking, disable grabbing input, otherwise enable
 		p->focus->update_grab_events(p->focus, p->has_x_input_extension, !p->app_excluded);
@@ -380,6 +381,7 @@ static void program_process_input(struct _program *p)
 		int curr_layout = get_curr_keyboard_group();
 		if ((p->last_layout != curr_layout) && prev == p->focus->owner_window)
 		{
+			p->undo_layout = NO_LANGUAGE;
 			if (xconfig->troubleshoot_switch)
 			{
 				p->changed_manual = MANUAL_FLAG_SET;
@@ -533,7 +535,9 @@ static void program_process_input(struct _program *p)
 			{
 				if (p->has_x_input_extension)
 				{
-					XGenericEventCookie *cookie = &p->event->event.xcookie;
+					// Replaying a correction overwrites the XEvent union.
+					XGenericEventCookie event_cookie = p->event->event.xcookie;
+					XGenericEventCookie *cookie = &event_cookie;
 					if (cookie->type == GenericEvent &&
 						cookie->extension == p->xi_opcode &&
 						XGetEventData(main_window->display, cookie))
@@ -558,6 +562,7 @@ static void program_process_input(struct _program *p)
 						}
 						case XI_RawButtonPress:
 						{
+							p->undo_layout = NO_LANGUAGE;
 							// Clear buffer only when clicked left button
 							//if (xi_event->detail == 1)
 							//{
@@ -883,6 +888,9 @@ static void program_perform_auto_action(struct _program *p, int action)
 	if (!xconfig->tracking_input || p->app_excluded)
 		return;
 
+	if (action != KLB_NO_ACTION || p->event->get_cur_keysym(p->event) == XK_Escape)
+		p->undo_layout = NO_LANGUAGE;
+
 	struct _buffer *string = p->buffer;
 	switch (action)
 	{
@@ -1024,7 +1032,8 @@ static void program_perform_auto_action(struct _program *p, int action)
 
 			// Send Event
 			p->event->event = p->event->default_event;
-			p->event->send_next_event(p->event);
+			if (!p->has_x_input_extension)
+				p->event->send_next_event(p->event);
 			p->event->default_event.xkey.keycode = 0;
 
 			p->last_action = ACTION_NONE;
@@ -1105,12 +1114,18 @@ static int program_perform_action(struct _program *p, enum _hotkey_action action
 
 			int curr_lang = get_curr_keyboard_group();
 			int next_lang = curr_lang;
-			do
+			if (action == ACTION_CHANGE_WORD && p->undo_layout >= 0 &&
+			    p->undo_layout < xconfig->handle->total_languages &&
+			    !xconfig->handle->languages[p->undo_layout].excluded)
+				next_lang = p->undo_layout;
+			else
 			{
-				next_lang++;
-				if (next_lang >= xconfig->handle->total_languages)
-					next_lang = 0;
-			} while (xconfig->handle->languages[next_lang].excluded && (next_lang != curr_lang));
+				do
+				{
+					next_lang = (next_lang + 1) % xconfig->handle->total_languages;
+				} while (xconfig->handle->languages[next_lang].excluded && next_lang != curr_lang);
+			}
+			p->undo_layout = NO_LANGUAGE;
 
 			if (next_lang == curr_lang)
 				break;
@@ -1384,10 +1399,91 @@ static int program_perform_action(struct _program *p, enum _hotkey_action action
 	return TRUE;
 }
 
+// Resolve punctuation in the layout used for each key, not in the US map.
+static int word_end(struct _buffer *b, int start)
+{
+	int end = b->cur_pos;
+	while (end > start)
+	{
+		int state = b->keycode_modifiers[end - 1];
+		KeySym sym = XkbKeycodeToKeysym(main_window->display, b->keycode[end - 1],
+		                               XkbGroupForCoreState(state), !!(state & ShiftMask));
+		if (sym > 127 || (!ispunct((unsigned char)sym) && sym != XK_space))
+			break;
+		end--;
+	}
+	return end;
+}
+
+// A US period or comma can be a Cyrillic letter. Try all layouts at each
+// length before dropping another key. Never use guesses for these matches.
+static int exact_layout(struct _buffer *word, int current)
+{
+	struct _xneur_handle *h = word->handle;
+	for (int pass = 0; pass < h->total_languages; pass++)
+	{
+		// Prefer the current layout on ties, then configured order.
+		int i = pass == 0 ? current : (pass <= current ? pass - 1 : pass);
+		struct _xneur_language *lang = &h->languages[i];
+		if (lang->excluded || lang->disable_auto_detection)
+			continue;
+		const char *text = word->i18n_content[i].content;
+		size_t len = strlen(text);
+		// Some spell checkers silently accept trailing punctuation.
+		if (!len || ispunct((unsigned char)text[len - 1]))
+			continue;
+		if (lang->dictionary->exist(lang->dictionary, text, BY_REGEXP))
+			return i;
+#ifdef WITH_ENCHANT
+		if (h->enchant_dicts[i] && !enchant_dict_check(h->enchant_dicts[i], text, len))
+			return i;
+#endif
+#ifdef WITH_ASPELL
+		if (h->spell_checkers[i] && aspell_speller_check(h->spell_checkers[i], text, len) > 0)
+			return i;
+#endif
+	}
+	return NO_LANGUAGE;
+}
+
+static int detect_word(struct _buffer *b, int current, int similar, int *suffix)
+{
+	int start = b->get_last_word_offset(b, b->content, b->cur_pos);
+	int end = word_end(b, start);
+	if (end <= start)
+		return NO_LANGUAGE;
+	if (end == b->cur_pos)
+		return check_lang(b->handle, b, current, similar);
+
+	struct _buffer *word = buffer_init(b->handle, b->keymap);
+	for (int i = start; i < b->cur_pos; i++)
+		word->add_symbol(word, b->content[i], b->keycode[i], b->keycode_modifiers[i]);
+
+	int lang = NO_LANGUAGE;
+	while (word->cur_pos > end - start)
+	{
+		lang = exact_layout(word, current);
+		if (lang != NO_LANGUAGE)
+			break;
+		word->del_symbol(word);
+	}
+	if (lang == NO_LANGUAGE)
+		lang = check_lang(b->handle, word, current, similar);
+	*suffix = b->cur_pos - start - word->cur_pos;
+	word->uninit(word);
+	return lang;
+}
+
 static int change(struct _program *p, int action, int check_similar_words)
 {
 	int cur_lang = get_curr_keyboard_group();
-	int new_lang = check_lang(xconfig->handle, p->buffer, cur_lang, check_similar_words);
+	int suffix = 0;
+	if (cur_lang < 0 || cur_lang >= xconfig->handle->total_languages ||
+	    xconfig->handle->languages[cur_lang].excluded)
+		return FALSE;
+	int new_lang = action == CHANGE_WORD_TO_LAYOUT_0
+		? detect_word(p->buffer, cur_lang, check_similar_words, &suffix)
+		: check_lang(xconfig->handle, p->buffer, cur_lang, check_similar_words);
 
 	if (new_lang == NO_LANGUAGE)
 	{
@@ -1401,7 +1497,20 @@ static int change(struct _program *p, int action, int check_similar_words)
 	}
 
 	// TODO: We support only up to 4 different languages
+	// XI2 observes the delimiter after the application has received it.
+	// Core X11 grabs it and forwards it after the replacement.
+	int replay_space = p->has_x_input_extension && action == CHANGE_WORD_TO_LAYOUT_0;
+	if (replay_space && p->event->default_event.xkey.keycode != p->event->space)
+		return FALSE;
+	if (replay_space)
+		p->event->send_backspaces(p->event, 1);
+	p->word_suffix = suffix;
 	program_change_word(p, action + (new_lang > 3 ? 3 : new_lang));
+	p->word_suffix = -1;
+	if (replay_space)
+		p->event->send_spaces(p->event, 1);
+	if (action == CHANGE_WORD_TO_LAYOUT_0)
+		p->undo_layout = cur_lang;
 	show_notify(NOTIFY_AUTOMATIC_CHANGE_WORD, NULL);
 
 	p->last_layout = new_lang;
@@ -1411,9 +1520,6 @@ static int change(struct _program *p, int action, int check_similar_words)
 
 static int program_check_lang_last_word(struct _program *p)
 {
-	if (xconfig->handle->languages[get_curr_keyboard_group()].excluded)
-		return FALSE;
-
 	if (p->app_forced_mode == FORCE_MODE_MANUAL)
 		return FALSE;
 
@@ -1421,7 +1527,7 @@ static int program_check_lang_last_word(struct _program *p)
 		return FALSE;
 
 	const char *word = p->buffer->get_last_word(p->buffer, p->buffer->content);
-	if (!word)
+	if (!word || !p->buffer->cur_pos)
 		return FALSE;
 
 	if ((p->buffer->content[p->buffer->cur_pos-1] == ' ') ||
@@ -1435,9 +1541,6 @@ static int program_check_lang_last_word(struct _program *p)
 
 static int program_check_lang_last_syllable(struct _program *p)
 {
-	if (xconfig->handle->languages[get_curr_keyboard_group()].excluded)
-		return FALSE;
-
 	if (p->app_forced_mode == FORCE_MODE_MANUAL)
 		return FALSE;
 
@@ -2627,7 +2730,13 @@ static void program_change_word(struct _program *p, enum _change_action action)
 			// Shift fields to point to begin of word
 			p->buffer->set_offset(p->buffer, offset);
 
+			// Only change the layout mask of the word. Replay its suffix
+			// with the original modifiers, including during manual undo.
+			int count = p->buffer->cur_pos;
+			p->buffer->cur_pos = p->word_suffix >= 0
+				? count - p->word_suffix : word_end(p->buffer, 0);
 			program_change_lang(p, action - CHANGE_WORD_TO_LAYOUT_0);
+			p->buffer->cur_pos = count;
 
 			int len = p->buffer->cur_pos;
 			if (p->last_action == ACTION_AUTOCOMPLETION)
@@ -3084,6 +3193,8 @@ struct _program* program_init(void)
 
 	struct _program *p = (struct _program*) malloc(sizeof(struct _program));
 	memset(p, 0, sizeof(struct _program));
+	p->word_suffix = -1;
+	p->undo_layout = NO_LANGUAGE;
 
 	int event = 0;
 	int error = 0;

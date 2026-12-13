@@ -38,6 +38,8 @@ struct _program
 	int  action_mode;
 
 	int  last_layout;
+	int undo_layout;  // Source of the last automatic word correction
+	int word_suffix;  // Number of trailing key events to keep unchanged
 
 	int user_action;
 	enum _hotkey_action action;
